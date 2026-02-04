@@ -1,5 +1,10 @@
-// Initialize xterm.js terminal
-const term = new Terminal({
+// Tab management state
+const tabs = [];
+let activeTabId = null;
+let tabCounter = 0;
+
+// Terminal configuration
+const terminalConfig = {
     cursorBlink: true,
     fontSize: 14,
     fontFamily: 'Menlo, Monaco, "Courier New", monospace',
@@ -26,94 +31,253 @@ const term = new Terminal({
     },
     cols: 80,
     rows: 24
-});
+};
 
-// Attach terminal to DOM
-term.open(document.getElementById('terminal'));
-
-// Fit terminal to window size
-function fitTerminal() {
+// Get terminal dimensions based on container size
+function getTerminalDimensions() {
     const container = document.getElementById('terminal-container');
-    const dims = {
+    return {
         cols: Math.floor(container.offsetWidth / 9),  // Approximate character width
         rows: Math.floor(container.offsetHeight / 17) // Approximate character height
     };
-    term.resize(dims.cols, dims.rows);
-    return dims;
 }
 
-// Initial fit
-const dims = fitTerminal();
+// Create WebSocket connection for a tab
+function createWebSocket(tab) {
+    const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${protocol}//${location.host}/ws`);
+
+    ws.onopen = () => {
+        console.log(`WebSocket connected for ${tab.title}`);
+
+        // Send initial terminal size
+        const dims = getTerminalDimensions();
+        ws.send(JSON.stringify({
+            type: 'resize',
+            cols: dims.cols,
+            rows: dims.rows
+        }));
+
+        // Focus terminal if this is the active tab
+        if (tab.id === activeTabId) {
+            tab.terminal.focus();
+        }
+    };
+
+    ws.onmessage = (event) => {
+        tab.terminal.write(event.data);
+    };
+
+    ws.onerror = (error) => {
+        console.error(`WebSocket error for ${tab.title}:`, error);
+        tab.terminal.write('\r\n\x1b[31mConnection error\x1b[0m\r\n');
+    };
+
+    ws.onclose = () => {
+        console.log(`WebSocket disconnected for ${tab.title}`);
+        tab.terminal.write('\r\n\x1b[33mConnection closed\x1b[0m\r\n');
+    };
+
+    return ws;
+}
+
+// Create a new tab
+function createTab() {
+    const tabId = `tab-${++tabCounter}`;
+    const title = `Terminal ${tabCounter}`;
+
+    // Create tab UI element
+    const tabElement = document.createElement('div');
+    tabElement.className = 'tab';
+    tabElement.dataset.tabId = tabId;
+
+    const tabTitle = document.createElement('span');
+    tabTitle.className = 'tab-title';
+    tabTitle.textContent = title;
+
+    const tabClose = document.createElement('button');
+    tabClose.className = 'tab-close';
+    tabClose.textContent = '×';
+    tabClose.onclick = (e) => {
+        e.stopPropagation();
+        closeTab(tabId);
+    };
+
+    tabElement.appendChild(tabTitle);
+    tabElement.appendChild(tabClose);
+    tabElement.onclick = () => switchTab(tabId);
+
+    document.getElementById('tab-list').appendChild(tabElement);
+
+    // Create terminal container
+    const container = document.createElement('div');
+    container.className = 'terminal-wrapper';
+    container.dataset.tabId = tabId;
+    document.getElementById('terminal-container').appendChild(container);
+
+    // Create terminal instance
+    const term = new Terminal(terminalConfig);
+    term.open(container);
+
+    // Fit terminal to container size
+    const dims = getTerminalDimensions();
+    term.resize(dims.cols, dims.rows);
+
+    // Handle terminal input
+    term.onData((data) => {
+        const tab = tabs.find(t => t.id === tabId);
+        if (tab && tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+            tab.ws.send(data);
+        }
+    });
+
+    // Handle terminal resize events
+    term.onResize(({ cols, rows }) => {
+        const tab = tabs.find(t => t.id === tabId);
+        if (tab && tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+            tab.ws.send(JSON.stringify({
+                type: 'resize',
+                cols: cols,
+                rows: rows
+            }));
+        }
+    });
+
+    // Create tab object
+    const tab = {
+        id: tabId,
+        title: title,
+        element: tabElement,
+        terminal: term,
+        container: container,
+        ws: null
+    };
+
+    tabs.push(tab);
+
+    // Create WebSocket connection
+    tab.ws = createWebSocket(tab);
+
+    // Switch to the new tab
+    switchTab(tabId);
+
+    return tab;
+}
+
+// Switch to a tab
+function switchTab(tabId) {
+    const tab = tabs.find(t => t.id === tabId);
+    if (!tab) return;
+
+    // Update active tab ID
+    activeTabId = tabId;
+
+    // Update tab UI
+    tabs.forEach(t => {
+        if (t.id === tabId) {
+            t.element.classList.add('active');
+            t.container.classList.add('active');
+        } else {
+            t.element.classList.remove('active');
+            t.container.classList.remove('active');
+        }
+    });
+
+    // Fit and focus the terminal
+    const dims = getTerminalDimensions();
+    tab.terminal.resize(dims.cols, dims.rows);
+    tab.terminal.focus();
+
+    // Send resize to server
+    if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+        tab.ws.send(JSON.stringify({
+            type: 'resize',
+            cols: dims.cols,
+            rows: dims.rows
+        }));
+    }
+}
+
+// Close a tab
+function closeTab(tabId) {
+    const tabIndex = tabs.findIndex(t => t.id === tabId);
+    if (tabIndex === -1) return;
+
+    // Prevent closing the last tab - create a new one instead
+    if (tabs.length === 1) {
+        console.log('Creating new tab before closing the last one');
+        createTab();
+    }
+
+    const tab = tabs[tabIndex];
+
+    // Close WebSocket
+    if (tab.ws) {
+        tab.ws.close();
+    }
+
+    // Dispose terminal
+    if (tab.terminal) {
+        tab.terminal.dispose();
+    }
+
+    // Remove DOM elements
+    if (tab.element) {
+        tab.element.remove();
+    }
+    if (tab.container) {
+        tab.container.remove();
+    }
+
+    // Remove from tabs array
+    tabs.splice(tabIndex, 1);
+
+    // If we closed the active tab, switch to another
+    if (activeTabId === tabId && tabs.length > 0) {
+        const newActiveTab = tabs[Math.min(tabIndex, tabs.length - 1)];
+        switchTab(newActiveTab.id);
+    }
+}
+
+// Update tab title
+function updateTabTitle(tabId, title) {
+    const tab = tabs.find(t => t.id === tabId);
+    if (!tab) return;
+
+    tab.title = title;
+    const titleElement = tab.element.querySelector('.tab-title');
+    if (titleElement) {
+        titleElement.textContent = title;
+    }
+}
 
 // Handle window resize
 let resizeTimeout;
 window.addEventListener('resize', () => {
     clearTimeout(resizeTimeout);
     resizeTimeout = setTimeout(() => {
-        const newDims = fitTerminal();
-        if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({
+        const activeTab = tabs.find(t => t.id === activeTabId);
+        if (!activeTab) return;
+
+        const dims = getTerminalDimensions();
+        activeTab.terminal.resize(dims.cols, dims.rows);
+
+        if (activeTab.ws && activeTab.ws.readyState === WebSocket.OPEN) {
+            activeTab.ws.send(JSON.stringify({
                 type: 'resize',
-                cols: newDims.cols,
-                rows: newDims.rows
+                cols: dims.cols,
+                rows: dims.rows
             }));
         }
     }, 250);
 });
 
-// WebSocket connection
-const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-const ws = new WebSocket(`${protocol}//${location.host}/ws`);
-
-// Connection opened
-ws.onopen = () => {
-    console.log('WebSocket connected');
-    term.focus();
-
-    // Send initial terminal size
-    ws.send(JSON.stringify({
-        type: 'resize',
-        cols: dims.cols,
-        rows: dims.rows
-    }));
-};
-
-// Receive data from server
-ws.onmessage = (event) => {
-    term.write(event.data);
-};
-
-// Send terminal input to server
-term.onData((data) => {
-    if (ws.readyState === WebSocket.OPEN) {
-        ws.send(data);
-    }
+// New tab button handler
+document.getElementById('new-tab-btn').addEventListener('click', () => {
+    createTab();
 });
 
-// Handle terminal resize (user-initiated)
-term.onResize(({ cols, rows }) => {
-    if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
-            type: 'resize',
-            cols: cols,
-            rows: rows
-        }));
-    }
-});
-
-// Connection error
-ws.onerror = (error) => {
-    console.error('WebSocket error:', error);
-    term.write('\r\n\x1b[31mConnection error\x1b[0m\r\n');
-};
-
-// Connection closed
-ws.onclose = () => {
-    console.log('WebSocket disconnected');
-    term.write('\r\n\x1b[33mConnection closed\x1b[0m\r\n');
-};
-
-// Focus terminal on page load
+// Initialize: Create first tab on load
 window.addEventListener('load', () => {
-    term.focus();
+    createTab();
 });
