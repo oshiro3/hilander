@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"hilander/internal/terminal"
@@ -66,20 +68,41 @@ func (s *Session) Start() {
 func (s *Session) readFromClient() {
 	defer s.cancel()
 
+	// Set up a ticker to periodically check context
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
 	for {
+		// Check context before each read
 		select {
 		case <-s.ctx.Done():
 			return
 		default:
 		}
 
+		// Set read deadline to make ReadMessage interruptible
+		s.conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+
 		messageType, message, err := s.conn.ReadMessage()
 		if err != nil {
+			// Check if it's a timeout error
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				// Timeout is expected - check context and continue
+				if s.ctx.Err() != nil {
+					return
+				}
+				continue
+			}
+
+			// Real error - log and exit
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure) {
 				log.Printf("[Session %s] WebSocket read error: %v", s.terminal.ID, err)
 			}
 			return
 		}
+
+		// Clear deadline after successful read
+		s.conn.SetReadDeadline(time.Time{})
 
 		// Handle text messages (could be resize commands or regular input)
 		if messageType == websocket.TextMessage {
@@ -107,25 +130,49 @@ func (s *Session) writeToClient() {
 
 	buf := make([]byte, 4096)
 	for {
+		// Check context before each read
 		select {
 		case <-s.ctx.Done():
 			return
 		default:
 		}
 
+		// Set read deadline on PTY to make it interruptible
+		// Use shorter deadline for more responsive cancellation
+		s.terminal.PTY.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+
 		n, err := s.terminal.PTY.Read(buf)
 		if err != nil {
+			// Check if it's a timeout error
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				// Timeout is expected - check context and continue
+				if s.ctx.Err() != nil {
+					return
+				}
+				continue
+			}
+
+			// Real error - log and exit
 			if err != io.EOF {
 				log.Printf("[Session %s] Failed to read from PTY: %v", s.terminal.ID, err)
 			}
 			return
 		}
 
+		// Clear deadline after successful read
+		s.terminal.PTY.SetReadDeadline(time.Time{})
+
 		if n > 0 {
+			// Set write deadline for WebSocket
+			s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+
 			if err := s.conn.WriteMessage(websocket.TextMessage, buf[:n]); err != nil {
 				log.Printf("[Session %s] Failed to write to WebSocket: %v", s.terminal.ID, err)
 				return
 			}
+
+			// Clear write deadline
+			s.conn.SetWriteDeadline(time.Time{})
 		}
 	}
 }
