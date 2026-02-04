@@ -42,7 +42,7 @@ func NewSession(conn *websocket.Conn, termSession *terminal.Session) *Session {
 // Start begins the bidirectional I/O relay between WebSocket and PTY
 func (s *Session) Start() {
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 
 	// Goroutine 1: Read from WebSocket and write to PTY (user input)
 	go func() {
@@ -56,7 +56,13 @@ func (s *Session) Start() {
 		s.writeToClient()
 	}()
 
-	// Wait for both goroutines to finish
+	// Goroutine 3: Monitor shell process exit
+	go func() {
+		defer wg.Done()
+		s.monitorShellExit()
+	}()
+
+	// Wait for any goroutine to finish (which triggers others via context)
 	wg.Wait()
 
 	// Cleanup
@@ -168,8 +174,11 @@ func (s *Session) writeToClient() {
 			continue
 		case result := <-readChan:
 			if result.err != nil {
-				// Real error - log and exit
-				if result.err != io.EOF {
+				// If EOF, the shell may have exited - give monitorShellExit time to handle it
+				if result.err == io.EOF {
+					// Wait a bit to let monitorShellExit send its message first
+					time.Sleep(200 * time.Millisecond)
+				} else {
 					log.Printf("[Session %s] Failed to read from PTY: %v", s.terminal.ID, result.err)
 				}
 				return
@@ -196,6 +205,41 @@ type readResult struct {
 	n    int
 	err  error
 	data []byte
+}
+
+// monitorShellExit waits for the shell process to exit and notifies client
+func (s *Session) monitorShellExit() {
+	select {
+	case <-s.terminal.ExitChan:
+		// Shell process exited normally
+		log.Printf("[Session %s] Shell exited, notifying client", s.terminal.ID)
+
+		// Send shell exit message to client with a deadline
+		exitMsg := map[string]string{
+			"type":    "shell_exited",
+			"message": "Shell process has exited",
+		}
+
+		if data, err := json.Marshal(exitMsg); err == nil {
+			// Set write deadline to ensure message gets sent
+			s.conn.SetWriteDeadline(time.Now().Add(1 * time.Second))
+			if err := s.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+				log.Printf("[Session %s] Failed to send shell exit message: %v", s.terminal.ID, err)
+			} else {
+				log.Printf("[Session %s] Shell exit message sent", s.terminal.ID)
+			}
+			s.conn.SetWriteDeadline(time.Time{})
+		}
+
+		// Small delay to ensure message is delivered before closing
+		time.Sleep(100 * time.Millisecond)
+
+		// Cancel context to stop other goroutines
+		s.cancel()
+	case <-s.ctx.Done():
+		// Session being closed - exit without notification
+		return
+	}
 }
 
 // Close cleans up the session resources

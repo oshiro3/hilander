@@ -13,10 +13,11 @@ import (
 
 // Session represents a terminal session with a PTY and shell process
 type Session struct {
-	ID      string
-	PTY     *os.File
-	Cmd     *exec.Cmd
-	Created time.Time
+	ID       string
+	PTY      *os.File
+	Cmd      *exec.Cmd
+	Created  time.Time
+	ExitChan chan struct{} // Signals when shell process exits
 }
 
 // NewSession creates a new terminal session with the specified shell
@@ -42,11 +43,15 @@ func NewSession(shellPath string) (*Session, error) {
 	}
 
 	session := &Session{
-		ID:      uuid.New().String(),
-		PTY:     ptmx,
-		Cmd:     cmd,
-		Created: time.Now(),
+		ID:       uuid.New().String(),
+		PTY:      ptmx,
+		Cmd:      cmd,
+		Created:  time.Now(),
+		ExitChan: make(chan struct{}),
 	}
+
+	// Monitor process exit in background
+	go session.monitorProcess()
 
 	log.Printf("[Session %s] Created with shell: %s", session.ID, shellPath)
 
@@ -61,11 +66,29 @@ func (s *Session) Resize(rows, cols uint16) error {
 	})
 }
 
+// monitorProcess waits for the shell process to exit and signals via ExitChan
+func (s *Session) monitorProcess() {
+	if s.Cmd == nil || s.Cmd.Process == nil {
+		return
+	}
+
+	// Wait for process to exit
+	err := s.Cmd.Wait()
+	if err != nil {
+		log.Printf("[Session %s] Shell process exited with error: %v", s.ID, err)
+	} else {
+		log.Printf("[Session %s] Shell process exited normally", s.ID)
+	}
+
+	// Signal that process has exited
+	close(s.ExitChan)
+}
+
 // Close cleans up the session by closing the PTY and killing the shell process
 func (s *Session) Close() error {
 	log.Printf("[Session %s] Closing session", s.ID)
 
-	// Close the PTY
+	// Close the PTY first to unblock any reads
 	if s.PTY != nil {
 		if err := s.PTY.Close(); err != nil {
 			log.Printf("[Session %s] Error closing PTY: %v", s.ID, err)
@@ -77,6 +100,15 @@ func (s *Session) Close() error {
 		if err := s.Cmd.Process.Kill(); err != nil {
 			log.Printf("[Session %s] Error killing process: %v", s.ID, err)
 		}
+	}
+
+	// Wait for monitorProcess goroutine to complete with timeout
+	select {
+	case <-s.ExitChan:
+		// Process exited cleanly
+	case <-time.After(500 * time.Millisecond):
+		// Timeout waiting for process exit
+		log.Printf("[Session %s] Timeout waiting for process exit", s.ID)
 	}
 
 	log.Printf("[Session %s] Session closed", s.ID)

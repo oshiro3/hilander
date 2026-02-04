@@ -81,6 +81,28 @@ function createWebSocket(tab, isReconnect = false) {
     };
 
     ws.onmessage = (event) => {
+        // Try to parse as JSON message
+        try {
+            const msg = JSON.parse(event.data);
+            if (msg.type === 'shell_exited') {
+                // Shell has exited - close tab without reconnecting
+                console.log(`Shell exited for ${tab.title}, closing tab`);
+                tab.shellExited = true;
+                tab.manuallyDisconnected = true;
+
+                // Show exit message
+                tab.terminal.write('\r\n\x1b[33mShell exited. Tab will close.\x1b[0m\r\n');
+
+                // Close tab after a short delay
+                setTimeout(() => {
+                    closeTab(tab.id);
+                }, 1000);
+                return;
+            }
+        } catch (e) {
+            // Not JSON, treat as regular terminal output
+        }
+
         tab.terminal.write(event.data);
     };
 
