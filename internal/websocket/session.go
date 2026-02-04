@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"log"
-	"net"
 	"sync"
 	"time"
 
@@ -68,60 +67,69 @@ func (s *Session) Start() {
 func (s *Session) readFromClient() {
 	defer s.cancel()
 
-	// Set up a ticker to periodically check context
+	// Create a channel for WebSocket reads
+	readChan := make(chan wsReadResult)
+
+	// Start goroutine to read from WebSocket
+	go func() {
+		for {
+			messageType, message, err := s.conn.ReadMessage()
+			select {
+			case readChan <- wsReadResult{messageType: messageType, message: message, err: err}:
+			case <-s.ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
-		// Check context before each read
 		select {
 		case <-s.ctx.Done():
 			return
-		default:
-		}
-
-		// Set read deadline to make ReadMessage interruptible
-		s.conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-
-		messageType, message, err := s.conn.ReadMessage()
-		if err != nil {
-			// Check if it's a timeout error
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				// Timeout is expected - check context and continue
-				if s.ctx.Err() != nil {
-					return
+		case <-ticker.C:
+			// Periodic context check
+			continue
+		case result := <-readChan:
+			if result.err != nil {
+				// Any read error - log and exit
+				if websocket.IsUnexpectedCloseError(result.err, websocket.CloseGoingAway, websocket.CloseNormalClosure) {
+					log.Printf("[Session %s] WebSocket read error: %v", s.terminal.ID, result.err)
 				}
-				continue
+				return
 			}
 
-			// Real error - log and exit
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure) {
-				log.Printf("[Session %s] WebSocket read error: %v", s.terminal.ID, err)
-			}
-			return
-		}
-
-		// Clear deadline after successful read
-		s.conn.SetReadDeadline(time.Time{})
-
-		// Handle text messages (could be resize commands or regular input)
-		if messageType == websocket.TextMessage {
-			// Try to parse as resize message
-			var resizeMsg ResizeMessage
-			if err := json.Unmarshal(message, &resizeMsg); err == nil && resizeMsg.Type == "resize" {
-				if err := s.terminal.Resize(resizeMsg.Rows, resizeMsg.Cols); err != nil {
-					log.Printf("[Session %s] Failed to resize terminal: %v", s.terminal.ID, err)
+			// Handle text messages (could be resize commands or regular input)
+			if result.messageType == websocket.TextMessage {
+				// Try to parse as resize message
+				var resizeMsg ResizeMessage
+				if err := json.Unmarshal(result.message, &resizeMsg); err == nil && resizeMsg.Type == "resize" {
+					if err := s.terminal.Resize(resizeMsg.Rows, resizeMsg.Cols); err != nil {
+						log.Printf("[Session %s] Failed to resize terminal: %v", s.terminal.ID, err)
+					}
+					continue
 				}
-				continue
 			}
-		}
 
-		// Write input to PTY
-		if _, err := s.terminal.PTY.Write(message); err != nil {
-			log.Printf("[Session %s] Failed to write to PTY: %v", s.terminal.ID, err)
-			return
+			// Write input to PTY
+			if _, err := s.terminal.PTY.Write(result.message); err != nil {
+				log.Printf("[Session %s] Failed to write to PTY: %v", s.terminal.ID, err)
+				return
+			}
 		}
 	}
+}
+
+// wsReadResult holds the result of a WebSocket read operation
+type wsReadResult struct {
+	messageType int
+	message     []byte
+	err         error
 }
 
 // writeToClient reads from the PTY and writes to the WebSocket
@@ -129,52 +137,65 @@ func (s *Session) writeToClient() {
 	defer s.cancel()
 
 	buf := make([]byte, 4096)
+
+	// Create a channel for PTY reads
+	readChan := make(chan readResult)
+
+	// Start goroutine to read from PTY
+	go func() {
+		for {
+			n, err := s.terminal.PTY.Read(buf)
+			select {
+			case readChan <- readResult{n: n, err: err, data: append([]byte(nil), buf[:n]...)}:
+			case <-s.ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
 	for {
-		// Check context before each read
 		select {
 		case <-s.ctx.Done():
 			return
-		default:
-		}
-
-		// Set read deadline on PTY to make it interruptible
-		// Use shorter deadline for more responsive cancellation
-		s.terminal.PTY.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-
-		n, err := s.terminal.PTY.Read(buf)
-		if err != nil {
-			// Check if it's a timeout error
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				// Timeout is expected - check context and continue
-				if s.ctx.Err() != nil {
-					return
+		case <-ticker.C:
+			// Periodic context check
+			continue
+		case result := <-readChan:
+			if result.err != nil {
+				// Real error - log and exit
+				if result.err != io.EOF {
+					log.Printf("[Session %s] Failed to read from PTY: %v", s.terminal.ID, result.err)
 				}
-				continue
-			}
-
-			// Real error - log and exit
-			if err != io.EOF {
-				log.Printf("[Session %s] Failed to read from PTY: %v", s.terminal.ID, err)
-			}
-			return
-		}
-
-		// Clear deadline after successful read
-		s.terminal.PTY.SetReadDeadline(time.Time{})
-
-		if n > 0 {
-			// Set write deadline for WebSocket
-			s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-
-			if err := s.conn.WriteMessage(websocket.TextMessage, buf[:n]); err != nil {
-				log.Printf("[Session %s] Failed to write to WebSocket: %v", s.terminal.ID, err)
 				return
 			}
 
-			// Clear write deadline
-			s.conn.SetWriteDeadline(time.Time{})
+			if result.n > 0 {
+				// Set write deadline for WebSocket
+				s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+
+				if err := s.conn.WriteMessage(websocket.TextMessage, result.data[:result.n]); err != nil {
+					log.Printf("[Session %s] Failed to write to WebSocket: %v", s.terminal.ID, err)
+					return
+				}
+
+				// Clear write deadline
+				s.conn.SetWriteDeadline(time.Time{})
+			}
 		}
 	}
+}
+
+// readResult holds the result of a PTY read operation
+type readResult struct {
+	n    int
+	err  error
+	data []byte
 }
 
 // Close cleans up the session resources
