@@ -247,12 +247,22 @@ func TestStaticFilesServed(t *testing.T) {
 			continue
 		}
 
-		buf := make([]byte, 10240)
-		n, _ := resp.Body.Read(buf)
-		content := string(buf[:n])
+		// Read entire response body
+		buf := make([]byte, 0, 64*1024) // 64KB initial capacity
+		chunk := make([]byte, 4096)
+		for {
+			n, err := resp.Body.Read(chunk)
+			if n > 0 {
+				buf = append(buf, chunk[:n]...)
+			}
+			if err != nil {
+				break
+			}
+		}
+		content := string(buf)
 
 		if !strings.Contains(content, tt.contains) {
-			t.Errorf("Expected %s to contain '%s'", tt.path, tt.contains)
+			t.Errorf("Expected %s to contain '%s' (file size: %d bytes)", tt.path, tt.contains, len(content))
 		}
 	}
 

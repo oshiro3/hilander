@@ -42,13 +42,29 @@ function getTerminalDimensions() {
     };
 }
 
-// Create WebSocket connection for a tab
-function createWebSocket(tab) {
+// Create WebSocket connection for a tab with auto-reconnect
+function createWebSocket(tab, isReconnect = false) {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${protocol}//${location.host}/ws`);
 
+    // Initialize reconnection state if not exists
+    if (!tab.reconnectAttempts) {
+        tab.reconnectAttempts = 0;
+        tab.maxReconnectAttempts = 5;
+        tab.reconnectDelay = 1000; // Start with 1 second
+        tab.manuallyDisconnected = false;
+    }
+
     ws.onopen = () => {
         console.log(`WebSocket connected for ${tab.title}`);
+
+        // Reset reconnection state on successful connection
+        tab.reconnectAttempts = 0;
+        tab.reconnectDelay = 1000;
+
+        if (isReconnect) {
+            tab.terminal.write('\r\n\x1b[32mConnection restored\x1b[0m\r\n');
+        }
 
         // Send initial terminal size
         const dims = getTerminalDimensions();
@@ -73,9 +89,36 @@ function createWebSocket(tab) {
         tab.terminal.write('\r\n\x1b[31mConnection error\x1b[0m\r\n');
     };
 
-    ws.onclose = () => {
-        console.log(`WebSocket disconnected for ${tab.title}`);
-        tab.terminal.write('\r\n\x1b[33mConnection closed\x1b[0m\r\n');
+    ws.onclose = (event) => {
+        console.log(`WebSocket disconnected for ${tab.title} (code: ${event.code})`);
+
+        // Don't reconnect if manually disconnected or tab is being closed
+        if (tab.manuallyDisconnected) {
+            tab.terminal.write('\r\n\x1b[33mConnection closed\x1b[0m\r\n');
+            return;
+        }
+
+        // Check if tab still exists in tabs array
+        if (!tabs.find(t => t.id === tab.id)) {
+            console.log(`Tab ${tab.title} was removed, not reconnecting`);
+            return;
+        }
+
+        // Attempt to reconnect
+        if (tab.reconnectAttempts < tab.maxReconnectAttempts) {
+            tab.reconnectAttempts++;
+            const delay = Math.min(tab.reconnectDelay * tab.reconnectAttempts, 10000);
+
+            tab.terminal.write(`\r\n\x1b[33mConnection closed. Reconnecting in ${delay/1000}s... (${tab.reconnectAttempts}/${tab.maxReconnectAttempts})\x1b[0m\r\n`);
+
+            tab.reconnectTimeout = setTimeout(() => {
+                console.log(`Attempting to reconnect ${tab.title} (attempt ${tab.reconnectAttempts})`);
+                tab.ws = createWebSocket(tab, true);
+            }, delay);
+        } else {
+            tab.terminal.write('\r\n\x1b[31mConnection lost. Maximum reconnection attempts reached.\x1b[0m\r\n');
+            tab.terminal.write('\x1b[33mClose this tab and open a new one to reconnect.\x1b[0m\r\n');
+        }
     };
 
     return ws;
@@ -210,6 +253,15 @@ function closeTab(tabId) {
     }
 
     const tab = tabs[tabIndex];
+
+    // Mark as manually disconnected to prevent reconnection
+    tab.manuallyDisconnected = true;
+
+    // Clear any pending reconnection timeout
+    if (tab.reconnectTimeout) {
+        clearTimeout(tab.reconnectTimeout);
+        tab.reconnectTimeout = null;
+    }
 
     // Close WebSocket
     if (tab.ws) {
